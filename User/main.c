@@ -1,11 +1,9 @@
 /*
- * @brief   模型火箭姿态自稳系统（横滚/俯仰舵机控制 + OLED显示）
- * @note    MCU: STM32F103C8T6, 舵机: PA6(TIM3_CH1), PA7(TIM3_CH2)
+ * @brief   模型火箭飞行控制系统（姿态解算 + 飞行检测/自动开仓 + OLED显示）
+ * @note    MCU: STM32F103C8T6, 开仓舵机: PA11(TIM1_CH4)（姿态舵机参数见下方备注块）
  *          OLED: I2C1(PB8 SCL, PB9 SDA), MPU6050: I2C2(PB10 SCL, PB11 SDA)
  *          Beeper: PB12 开漏输出 + 10k上拉到5V，驱动PNP高边开关，低电平响
  * @version 优化版：卡尔曼滤波（可选）、硬件/软件I2C可选、PID计算精简
- *          控制模式：0停用/1普通比例/2神经自适应PID
- *          开仓后姿态舵机锁死中立
  *          蜂鸣器三档：关仓未发射心跳式哔哔响，关仓已发射三连哔，开仓后持续响
  *          倾斜保险增加角速度条件，防止振动误触发
  *          最高点检测更灵敏，增加零速修正防止积分漂移
@@ -24,6 +22,19 @@
  *				4.Amax:_ Hmax:_		这一栏显示的是以Launch=1为起点，Door=1为重点，即火箭飞行过程中积分计算得到的最大加速度和最高点高度
  */
 
+/* ============ 姿态舵机备注（功能已移除，参数留档备查，便于后续重新开发） ============
+ * 姿态舵机1（横滚 Roll） : PA6 → TIM3_CH1，方向修正 SERVO1_DIR = 1
+ * 姿态舵机2（俯仰 Pitch）: PA7 → TIM3_CH2，方向修正 SERVO2_DIR = 1
+ * PWM 参数: 300Hz（72MHz ÷ 72分频 ÷ 3333周期），脉宽 = 1500 + 角度 × (2000/180) µs
+ * 限幅 servo_angle_limit = 30.0°，死区 deadband_angle = 5.0°（|角度| < 死区 → 1500µs 中立）
+ * 控制模式 CONTROL_MODE: 0 停用（锁中立）/ 1 普通即时比例 / 2 神经自适应PID
+ * 比例初值 initial_gain = 2.0，微分初值 initial_deriv = 0.02
+ * 神经PID学习率: P = 0.005 / I = 0.0001 / D = 0.001（横滚、俯仰同值）
+ * 神经PID限幅: 积分 NEURO_INTEGRAL_LIMIT = 6.0°，权值 NEURO_WEIGHT_LIMIT = 5.0
+ * 备注: 原全局控制周期 dt = 0.01s 仅服务于姿态控制，已随功能移除（姿态解算内部仍有局部 dt）
+ * 注意: 开仓舵机 SERVO3（PA11/TIM1_CH4）是独立功能，仍在运行，勿混淆
+ * ============================================================================= */
+
 #include "stm32f10x.h"
 #include <math.h>
 #include <stdio.h>
@@ -31,11 +42,6 @@
 #include <string.h>
 
 // ==================== 硬件引脚宏定义 ====================
-#define SERVO1_GPIO_PORT        GPIOA
-#define SERVO1_GPIO_PIN         GPIO_Pin_6
-#define SERVO2_GPIO_PORT        GPIOA
-#define SERVO2_GPIO_PIN         GPIO_Pin_7
-
 #define OLED_I2C_PORT           GPIOB
 #define OLED_SCL_PIN            GPIO_Pin_8
 #define OLED_SDA_PIN            GPIO_Pin_9
@@ -60,12 +66,6 @@
 
 // ==================== 用户调参区域 ====================
 
-// ---------- 控制模式 ----------
-// 0: 停用姿态舵机（锁死中立）
-// 1: 普通即时比例控制（仅比例，最快响应）
-// 2: 神经自适应PID（积分+微分，消除静差）
-#define CONTROL_MODE            0 
-
 // ---------- 算法选项 ----------
 #define USE_KALMAN_FILTER       1   // 1: 启用卡尔曼滤波（提高精度，略微增加CPU负载）
                                     // 0: 使用传统互补滤波（更轻量）
@@ -81,32 +81,8 @@ float tilt_angle_limit = 60.0f;     // 倾斜角阈值（度）
 float safety_delay_sec = 5.0f;      // 发射后强制开仓延时（时间保险/秒）
 float startAcc = 5.0f;             // 起飞加速度阈值（m/s²）
 
-// ---------- 舵机物理限制 & 方向 ----------
-float servo_angle_limit = 30.0f;    // 姿态舵机最大偏转角度（度）
-float deadband_angle = 5.0f;        // 死区角度（度）
-#define SERVO1_DIR              1   // 横滚方向修正（1 或 -1）
-#define SERVO2_DIR              1   // 俯仰方向修正
-
-// ---------- PWM 频率 ----------
-#define SERVO_PWM_FREQ_HZ       300 // 固定300Hz
-
-// ---------- 神经自适应PID参数（仅模式2生效） ----------
-float initial_gain = 2.0f;          // 初始比例增益
-float initial_deriv = 0.02f;        // 初始微分增益
-
-#define NEURO_LEARN_RATE_P_R     0.005f  // 横滚比例学习率
-#define NEURO_LEARN_RATE_I_R     0.0001f // 横滚积分学习率
-#define NEURO_LEARN_RATE_D_R     0.001f  // 横滚微分学习率
-#define NEURO_LEARN_RATE_P_P     0.005f
-#define NEURO_LEARN_RATE_I_P     0.0001f
-#define NEURO_LEARN_RATE_D_P     0.001f
-
-#define NEURO_INTEGRAL_LIMIT     6.0f    // 积分限幅（度）
-#define NEURO_WEIGHT_LIMIT       5.0f    // 权值限幅
-
 // ---------- 姿态解算 ----------
 float comp_filter_alpha = 0.96f;        // 互补滤波权重（仅当 USE_KALMAN_FILTER=0 时生效）
-float dt = 0.01f;                       // 固定控制周期（秒）
 uint16_t calib_samples = 500;           // 校准采样次数
 uint8_t mpu_dlpf_cfg = 0x03;            // MPU6050内部低通滤波（0x03=44Hz）
 
@@ -228,16 +204,6 @@ uint8_t calib_anim_on = 0;      // 1: MPU6050_Calibrate() 内刷新 |/-\ 动画
 const char* status_line_msg = "=> Calibrate Done!";
 /* =================================================== */
 
-// 神经PID状态（仅模式2）
-#if CONTROL_MODE == 2
-static float neuro_wp_r = 0.0f, neuro_wi_r = 0.0f, neuro_wd_r = 0.0f;
-static float neuro_prev_e_r = 0.0f, neuro_prev_u_r = 0.0f;
-static float neuro_int_r = 0.0f;
-static float neuro_wp_p = 0.0f, neuro_wi_p = 0.0f, neuro_wd_p = 0.0f;
-static float neuro_prev_e_p = 0.0f, neuro_prev_u_p = 0.0f;
-static float neuro_int_p = 0.0f;
-#endif
-
 // 卡尔曼滤波状态（仅当 USE_KALMAN_FILTER=1 时使用）
 #if USE_KALMAN_FILTER
 typedef struct {
@@ -276,10 +242,6 @@ void MPU6050_Calibrate(void);
 
 void Attitude_Update(void);
 
-void Servo_Init(void);
-void Servo_SetAngle(uint8_t channel, float target_angle);
-void Servo_Reset(void);
-
 void Servo3_Init(void);
 void Servo3_SetAngle(float angle);
 void Servo3_Toggle(void);
@@ -291,8 +253,6 @@ void Button_Init(void);
 uint8_t Button_IsPressed(void);
 
 void System_Init(void);
-
-static void NeuroPID_Reset(void);
 
 void Beeper_Init(void);
 void Beeper_On(void);
@@ -859,7 +819,6 @@ void Attitude_Update(void) {
                 tilt_exceed_counter = 0;
                 roll_angle = 0.0f; pitch_angle = 0.0f;
                 gyro_rate_x_deg = 0.0f; gyro_rate_y_deg = 0.0f;
-                NeuroPID_Reset();
             }
         } else {
             tilt_exceed_counter = 0;
@@ -938,7 +897,6 @@ void Attitude_Update(void) {
             safety_deadline_ms = 0; prev_vel = 0.0f;
             roll_angle = 0.0f; pitch_angle = 0.0f;
             gyro_rate_x_deg = 0.0f; gyro_rate_y_deg = 0.0f;
-            NeuroPID_Reset();
             return;
         }
 
@@ -951,19 +909,9 @@ void Attitude_Update(void) {
             safety_deadline_ms = 0;
             roll_angle = 0.0f; pitch_angle = 0.0f;
             gyro_rate_x_deg = 0.0f; gyro_rate_y_deg = 0.0f;
-            NeuroPID_Reset();
         }
         prev_vel = vertical_velocity;
     }
-}
-
-// ==================== 神经PID复位 ====================
-static void NeuroPID_Reset(void) {
-#if CONTROL_MODE == 2
-    neuro_int_r = 0.0f; neuro_int_p = 0.0f;
-    neuro_prev_e_r = 0.0f; neuro_prev_e_p = 0.0f;
-    neuro_prev_u_r = 0.0f; neuro_prev_u_p = 0.0f;
-#endif
 }
 
 /* === SelfTest 新增：飞行状态复位 === */
@@ -983,55 +931,10 @@ void FlightState_Reset(void) {
     gyro_rate_y_deg = 0.0f;
 
     // 注意：launch_latched 和 open_reason 不在这里清零，只有校准才清
-    NeuroPID_Reset();
 }
 /* =================================== */
 
-// ==================== 舵机控制 ====================
-void Servo_Init(void) {
-    GPIO_InitTypeDef GPIO_InitStructure;
-    TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure;
-    TIM_OCInitTypeDef TIM_OCInitStructure;
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_AFIO, ENABLE);
-    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
-
-    GPIO_InitStructure.GPIO_Pin = SERVO1_GPIO_PIN | SERVO2_GPIO_PIN;
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_Init(SERVO1_GPIO_PORT, &GPIO_InitStructure);
-
-    TIM_TimeBaseStructure.TIM_Period = 3332;
-    TIM_TimeBaseStructure.TIM_Prescaler = 71;
-    TIM_TimeBaseStructure.TIM_ClockDivision = TIM_CKD_DIV1;
-    TIM_TimeBaseStructure.TIM_CounterMode = TIM_CounterMode_Up;
-    TIM_TimeBaseInit(TIM3, &TIM_TimeBaseStructure);
-
-    TIM_OCInitStructure.TIM_OCMode = TIM_OCMode_PWM1;
-    TIM_OCInitStructure.TIM_OutputState = TIM_OutputState_Enable;
-    TIM_OCInitStructure.TIM_OCPolarity = TIM_OCPolarity_High;
-    TIM_OCInitStructure.TIM_Pulse = 1500;
-    TIM_OC1Init(TIM3, &TIM_OCInitStructure); TIM_OC1PreloadConfig(TIM3, TIM_OCPreload_Enable);
-    TIM_OC2Init(TIM3, &TIM_OCInitStructure); TIM_OC2PreloadConfig(TIM3, TIM_OCPreload_Enable);
-    TIM_Cmd(TIM3, ENABLE);
-}
-
-void Servo_SetAngle(uint8_t channel, float target_angle) {
-    if (channel == 1) target_angle *= SERVO1_DIR;
-    else if (channel == 2) target_angle *= SERVO2_DIR;
-    if (target_angle > servo_angle_limit) target_angle = servo_angle_limit;
-    if (target_angle < -servo_angle_limit) target_angle = -servo_angle_limit;
-    uint16_t pulse;
-    if (fabs(target_angle) < deadband_angle) pulse = 1500;
-    else pulse = (uint16_t)(1500 + target_angle * (2000.0f / 180.0f));
-    if (channel == 1) TIM_SetCompare1(TIM3, pulse);
-    else if (channel == 2) TIM_SetCompare2(TIM3, pulse);
-}
-
-void Servo_Reset(void) {
-    TIM_SetCompare1(TIM3, 1500);
-    TIM_SetCompare2(TIM3, 1500);
-}
-
+// ==================== 开仓舵机控制 ====================
 void Servo3_Init(void) {
     GPIO_InitTypeDef GPIO_InitStructure;
     TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure;
@@ -1582,7 +1485,6 @@ int main(void) {
     OLED_ShowString(0, 0, DISPLAY_ROCKET_NAME);
 
     MPU6050_Init();
-    Servo_Init();
     Button_Init();
     Servo3_Init();
     Button2_Init();
@@ -1601,12 +1503,6 @@ int main(void) {
     launch_latched = 0;
     open_reason = 0;
 
-#if CONTROL_MODE == 2
-    neuro_wp_r = initial_gain; neuro_wd_r = initial_deriv; neuro_wi_r = 0.0f;
-    neuro_wp_p = initial_gain; neuro_wd_p = initial_deriv; neuro_wi_p = 0.0f;
-    NeuroPID_Reset();
-#endif
-
     status_line_msg = DISPLAY_CALIB_DONE;
     OLED_ShowString(0, 4, status_line_msg);
 
@@ -1619,80 +1515,6 @@ int main(void) {
         if (sysTick_ms - last_update >= 10) {
             last_update = sysTick_ms;
             Attitude_Update();
-
-            if (servo3_state == 1) {
-                Servo_SetAngle(1, 0.0f);
-                Servo_SetAngle(2, 0.0f);
-            } else {
-#if CONTROL_MODE == 0
-                Servo_SetAngle(1, 0.0f);
-                Servo_SetAngle(2, 0.0f);
-#elif CONTROL_MODE == 1
-                float u_r = -roll_angle * initial_gain;
-                float u_p = -pitch_angle * initial_gain;
-                if (u_r > servo_angle_limit) u_r = servo_angle_limit;
-                if (u_r < -servo_angle_limit) u_r = -servo_angle_limit;
-                if (u_p > servo_angle_limit) u_p = servo_angle_limit;
-                if (u_p < -servo_angle_limit) u_p = -servo_angle_limit;
-                Servo_SetAngle(1, u_r);
-                Servo_SetAngle(2, u_p);
-#else
-                float e_r = -roll_angle;
-                float e_p = -pitch_angle;
-                float de_r = e_r - neuro_prev_e_r;
-                float de_p = e_p - neuro_prev_e_p;
-
-                if ((e_r * neuro_prev_e_r) < 0.0f) { neuro_int_r = 0.0f; neuro_prev_e_r = 0.0f; }
-                if ((e_p * neuro_prev_e_p) < 0.0f) { neuro_int_p = 0.0f; neuro_prev_e_p = 0.0f; }
-
-                neuro_int_r += e_r * dt;
-                neuro_int_p += e_p * dt;
-                if (neuro_int_r > NEURO_INTEGRAL_LIMIT) neuro_int_r = NEURO_INTEGRAL_LIMIT;
-                if (neuro_int_r < -NEURO_INTEGRAL_LIMIT) neuro_int_r = -NEURO_INTEGRAL_LIMIT;
-                if (neuro_int_p > NEURO_INTEGRAL_LIMIT) neuro_int_p = NEURO_INTEGRAL_LIMIT;
-                if (neuro_int_p < -NEURO_INTEGRAL_LIMIT) neuro_int_p = -NEURO_INTEGRAL_LIMIT;
-
-                float u_r = neuro_wp_r * e_r + neuro_wi_r * neuro_int_r + neuro_wd_r * de_r;
-                float u_p = neuro_wp_p * e_p + neuro_wi_p * neuro_int_p + neuro_wd_p * de_p;
-                if (u_r > servo_angle_limit) u_r = servo_angle_limit;
-                if (u_r < -servo_angle_limit) u_r = -servo_angle_limit;
-                if (u_p > servo_angle_limit) u_p = servo_angle_limit;
-                if (u_p < -servo_angle_limit) u_p = -servo_angle_limit;
-
-                float u_abs_r = neuro_prev_u_r > 0 ? neuro_prev_u_r : -neuro_prev_u_r;
-                float u_abs_p = neuro_prev_u_p > 0 ? neuro_prev_u_p : -neuro_prev_u_p;
-                float factor_r = e_r * u_abs_r * (2.0f * e_r - neuro_prev_e_r);
-                float factor_p = e_p * u_abs_p * (2.0f * e_p - neuro_prev_e_p);
-
-                neuro_wp_r += NEURO_LEARN_RATE_P_R * factor_r;
-                neuro_wi_r += NEURO_LEARN_RATE_I_R * factor_r;
-                neuro_wd_r += NEURO_LEARN_RATE_D_R * factor_r;
-                neuro_wp_p += NEURO_LEARN_RATE_P_P * factor_p;
-                neuro_wi_p += NEURO_LEARN_RATE_I_P * factor_p;
-                neuro_wd_p += NEURO_LEARN_RATE_D_P * factor_p;
-
-                if (neuro_wp_r > NEURO_WEIGHT_LIMIT) neuro_wp_r = NEURO_WEIGHT_LIMIT;
-                else if (neuro_wp_r < -NEURO_WEIGHT_LIMIT) neuro_wp_r = -NEURO_WEIGHT_LIMIT;
-                if (neuro_wi_r > NEURO_WEIGHT_LIMIT) neuro_wi_r = NEURO_WEIGHT_LIMIT;
-                else if (neuro_wi_r < -NEURO_WEIGHT_LIMIT) neuro_wi_r = -NEURO_WEIGHT_LIMIT;
-                if (neuro_wd_r > NEURO_WEIGHT_LIMIT) neuro_wd_r = NEURO_WEIGHT_LIMIT;
-                else if (neuro_wd_r < -NEURO_WEIGHT_LIMIT) neuro_wd_r = -NEURO_WEIGHT_LIMIT;
-                if (neuro_wp_p > NEURO_WEIGHT_LIMIT) neuro_wp_p = NEURO_WEIGHT_LIMIT;
-                else if (neuro_wp_p < -NEURO_WEIGHT_LIMIT) neuro_wp_p = -NEURO_WEIGHT_LIMIT;
-                if (neuro_wi_p > NEURO_WEIGHT_LIMIT) neuro_wi_p = NEURO_WEIGHT_LIMIT;
-                else if (neuro_wi_p < -NEURO_WEIGHT_LIMIT) neuro_wi_p = -NEURO_WEIGHT_LIMIT;
-                if (neuro_wd_p > NEURO_WEIGHT_LIMIT) neuro_wd_p = NEURO_WEIGHT_LIMIT;
-                else if (neuro_wd_p < -NEURO_WEIGHT_LIMIT) neuro_wd_p = -NEURO_WEIGHT_LIMIT;
-
-                neuro_prev_e_r = e_r;
-                neuro_prev_e_p = e_p;
-                neuro_prev_u_r = u_r;
-                neuro_prev_u_p = u_p;
-
-                Servo_SetAngle(1, u_r);
-                Servo_SetAngle(2, u_p);
-#endif
-            }
 
             if (!b1_busy) {
                 Beeper_Update();
@@ -1737,7 +1559,6 @@ int main(void) {
             OLED_ShowString(0, 0, DISPLAY_ROCKET_NAME);
             OLED_ShowString(0, 4, DISPLAY_CALIB_MSG);
 
-            Servo_Reset();
             calib_anim_on = 1;
             MPU6050_Calibrate();
             calib_anim_on = 0;
@@ -1756,12 +1577,6 @@ int main(void) {
             Servo3_SetAngle(SERVO3_ANGLE_DEFAULT);
             servo3_state = 0;
             safety_deadline_ms = 0;
-
-#if CONTROL_MODE == 2
-            neuro_wp_r = initial_gain; neuro_wd_r = initial_deriv; neuro_wi_r = 0.0f;
-            neuro_wp_p = initial_gain; neuro_wd_p = initial_deriv; neuro_wi_p = 0.0f;
-            NeuroPID_Reset();
-#endif
 
             Beeper_Off();
             beep_mode_cur = 0xFF;
