@@ -1,0 +1,37 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "debug",
+      "displayName": "Debug (-Og，适合调试)",
+      "description": "调试构建：-Og 优化 + 完整调试信息，配合 OpenOCD 单步调试",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "release",
+      "displayName": "Release (-Os，体积优先)",
+      "description": "发布构建：-Os 尺寸优化，固件更小",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "displayName": "构建 (Debug)"
+    },
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "displayName": "构建 (Release)"
+    }
+  ]
+}
