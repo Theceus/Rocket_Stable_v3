@@ -10,9 +10,14 @@
  * 本文件自己提供等价桩——它们是"已实现"的函数而非 nosys 的"未实现"桩，
  * 因此构建输出保持干净。
  *
- * 火箭固件不做文件 I/O（sprintf 只写 OLED 显示缓冲）、也不做动态内存
- * （全部静态分配），所以下面的桩在运行时永远不会被真正调用，只为满足链接。
- * 日后若用到文件操作或 malloc，需要换成真实实现。
+ * 火箭固件不做文件 I/O（sprintf 只写 OLED 显示缓冲），文件/IO 类桩在运行时
+ * 不会被真正调用，只为满足链接。
+ * 注意：_sbrk 不能是假桩！newlib 的 printf/sprintf 浮点路径（_dtoa_r 等）
+ * 内部会通过 _malloc_r → _sbrk_r 申请临时缓冲；若 _sbrk 恒返回 -1，malloc
+ * 得到坏指针且不校验，就会向 0x00000000 写入 → 总线错误 → 硬 fault
+ * （2026-12-30 实测：固件启动即崩在 _dtoa_r，板子"没反应"）。
+ * 下面的 _sbrk 提供真实堆：从链接脚本的 end（.bss 末尾）向上生长，
+ * 上限 4KB，剩余 ~13KB 留给栈，足够本固件使用。
  */
 
 #include <errno.h>
@@ -48,6 +53,31 @@ int _kill(int pid, int sig)                  { (void)pid; (void)sig; errno = EIN
      用 WFI 让 CPU  halt ---- */
 void _exit(int status)                       { (void)status; while (1) { __asm volatile ("wfi"); } }
 
-/* ---- 动态内存：火箭固件全静态分配，不调用 malloc。
-     日后若用 malloc，需要真实堆（按链接脚本向上生长） ---- */
-void *_sbrk(ptrdiff_t incr)                  { (void)incr; errno = ENOMEM; return (void *)-1; }
+/* ---- 动态内存：真实堆（newlib 的 printf 浮点路径内部会调 malloc，见文件头注释）----
+     堆从链接脚本的 end（.bss 末尾，已 8 字节对齐）向上生长；
+     上限 end+4KB，其余 ~13KB 留给栈（本固件调用链很浅，实测够用）。
+     _sbrk(0) 仅查询当前断点（newlib 初始化 __malloc_sbrk_start 时会调用）。 */
+extern char end;      /* 链接脚本 PROVIDE(end = .)：.bss 末尾 */
+extern char _estack;  /* 链接脚本：栈顶 0x20005000（备用参照） */
+
+void *_sbrk(ptrdiff_t incr)
+{
+    static char *heap_end = NULL;
+    char *prev;
+
+    if (heap_end == NULL) {
+        heap_end = &end;
+    }
+    prev = heap_end;
+
+    char *next  = heap_end + incr;
+    char *limit = &end + 0x1000;   /* 堆上限：end + 4KB */
+
+    if (next > limit || (incr < 0 && next < &end)) {
+        errno = ENOMEM;
+        return (void *)-1;
+    }
+
+    heap_end = next;
+    return prev;
+}

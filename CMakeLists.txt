@@ -76,7 +76,17 @@ target_compile_options(${FIRMWARE_NAME} PRIVATE
 # 注：main.c 用 sprintf("%.2f") 在 OLED 上显示浮点数（加速度/高度等），
 #     newlib-nano 默认不含浮点 printf，必须 -u _printf_float 把它拉进来，
 #     否则 %.2f 会输出错误。固件实测约 36.5KB（text+data），仍远小于 64KB Flash。
+#
+# ⚠ 链接命令必须带 -mcpu/-mthumb（与编译选项一致），否则启动即 HardFault：
+#   本工具链的 newlib 按 multilib 分发——顶层 lib\gcc\...\14.2.1\libg_nano.a
+#   是 ARM 模式版本，Thumb 版在 thumb\v7-m\nofp\ 子目录里。链接驱动按 -m 标志
+#   选 multilib：链接命令缺 -mthumb 时会选中顶层 ARM 库，且 ld 因 ELF 不记录
+#   ISA 模式而误以为整个镜像是 ARM 模式，不给 Thumb→ARM 调用生成跳板，
+#   运行时 Cortex-M 把 ARM 指令当 Thumb 解码，在 main() 之前的
+#   __libc_init_array 里立即 HardFault（实测 CFSR=0x00008200 总线错误）。
 target_link_options(${FIRMWARE_NAME} PRIVATE
+        -mcpu=cortex-m3
+        -mthumb
         -T${CMAKE_CURRENT_SOURCE_DIR}/STM32F103C8T6.ld
         -Wl,--gc-sections
         -Wl,-Map=${CMAKE_BINARY_DIR}/${FIRMWARE_NAME}.map
