@@ -12,8 +12,9 @@ cmake-build-*/
 *.log
 *.bak
 
-# IDE 配置
-.idea/
+# IDE 配置（.idea 默认忽略；放行运行配置目录，随仓库共享）
+.idea/*
+!.idea/runConfigurations/
 .vscode/
 
 # 系统文件
